@@ -74,12 +74,37 @@ const ytThumb = u => { const id=ytId(u); return id ? `https://i.ytimg.com/vi/${i
 const isFbVideo = u => /facebook\.com\/(share\/[rv]\/|reel|watch)|fb\.watch/.test(u||'');
 const wantsPreview = it => it.type!=='note' && (!it.imagePath || (isFbVideo(it.url) && !it.embedUrl)) && !ytId(it.url) && /^https?:/.test(it.url||'') && !/drive\.google|docs\.google|sharepoint|1drv|mega\.nz|eoffice|intranet|canva\.|miro\.com|^https?:\/\/10\./.test(it.url);
 const noPreview = new Set();
-async function fetchPreview(it){
-  if (!wantsPreview(it) || noPreview.has(it.id)) return false;
+const clip = (x,n) => { x=String(x||'').replace(/\s+/g,' ').trim(); return x.length>n ? x.slice(0,n-1).trim()+'…' : x; };
+/* a title the app made up (not typed by the user) */
+const GEN_RE = /^(Reel Facebook|โพสต์ Facebook|วิดีโอ Facebook|วิดีโอ YouTube|วิดีโอ TikTok|ลิงก์จาก .*|ลิงก์|Facebook|รายการใหม่)$/;
+const isGenericTitle = it => !!it && it.type!=='note' && (!it.title || it.title===it.url || it.title===guessTitle(it.url) || GEN_RE.test(it.title.trim()));
+const metaWanted = it => it && it.type!=='note' && /^https?:/.test(it.url||'') && !ytId(it.url) && !/drive\.google|docs\.google|sharepoint|1drv|mega\.nz|eoffice|intranet|^https?:\/\/(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(it.url);
+/* use the title, caption and page name the link gives (never over what the user typed) */
+function applyMeta(id, d){
+  const cur=S.items.get(id); if(!cur || !d) return false;
+  const next={...cur}; let ch=false;
+  const desc=String(d.description||'').trim(), ttl=String(d.title||'').trim(), site=String(d.site||'').trim();
+  const isFb=/facebook\.com|fb\.watch/.test(host(cur.url));
+  const first=(desc.split('\n').map(x=>x.trim()).find(Boolean))||'';
+  if (isGenericTitle(cur)){
+    const pick = isFb ? (first || ttl) : (ttl || first);
+    if (pick && !GEN_RE.test(pick)){ next.title=clip(pick, 90); ch=true; }
+  }
+  let body=desc; if (first && next.title===clip(first,90)) body=desc.split('\n').slice(desc.split('\n').findIndex(x=>x.trim())+1).join('\n').trim();
+  if (!cur.note && body && clip(body,90)!==next.title){ next.note=body.length>700?body.slice(0,699)+'…':body; ch=true; }
+  const who = isFb && ttl && ttl.length<60 && next.title!==clip(ttl,90) ? ttl : site;
+  if (who && !cur.site && who!==next.title){ next.site=clip(who,60); ch=true; }
+  if (ch) save('items', next, true);
+  return ch;
+}
+async function fetchPreview(it, metaOnly){
+  if (metaOnly ? !metaWanted(it) : (!wantsPreview(it) && !(isGenericTitle(it) && metaWanted(it)))) return false;
+  if (noPreview.has(it.id)) return false;
   try {
-    const { data, error } = await sb.functions.invoke('og-preview', { body: { url: it.url, id: it.id } });
+    const { data, error } = await sb.functions.invoke('og-preview', { body: { url: it.url, id: it.id, meta_only: !!metaOnly || !wantsPreview(it) } });
     const cur = S.items.get(it.id); if (cur && data?.embed) cur.embedUrl = data.embed;
-    if (error || !data?.ok){ noPreview.add(it.id); return !!data?.embed; }
+    const got = !error && applyMeta(it.id, data);
+    if (error || !data?.ok){ noPreview.add(it.id); return got || !!data?.embed; }
     if (cur){ cur.imagePath = data.path; }
     await shrinkStored(data.path);
     const { data: su } = await sb.storage.from('images').createSignedUrl(data.path, 60*60*24);
@@ -256,11 +281,11 @@ function readCache(){
 }
 
 /* ---------- data: Supabase ---------- */
-const SYS = t => t==='pin' || /^(task|due|bg|who|src):/.test(t);
+const SYS = t => t==='pin' || /^(task|due|bg|who|src|site):/.test(t);
 const toItem = r => { const tg=r.tags||[]; const get=p=>(tg.find(t=>t.startsWith(p))||'').slice(p.length);
-  return {id:r.id, boardId:r.board_id||'', type:r.type||'link', url:r.url||'', title:r.title||'', note:r.note||'', tags:tg.filter(t=>!SYS(t)), pinned:tg.includes('pin'), task:get('task:'), due:get('due:'), color:get('bg:'), owner:get('who:'), src:get('src:'), imagePath:r.image_path||'', embedUrl:r.embed_url||'', status:r.status||'active', source:r.source||'', createdAt:r.created_at||'', updatedAt:r.updated_at||''}; };
+  return {id:r.id, boardId:r.board_id||'', type:r.type||'link', url:r.url||'', title:r.title||'', note:r.note||'', tags:tg.filter(t=>!SYS(t)), pinned:tg.includes('pin'), task:get('task:'), due:get('due:'), color:get('bg:'), owner:get('who:'), src:get('src:'), site:get('site:'), imagePath:r.image_path||'', embedUrl:r.embed_url||'', status:r.status||'active', source:r.source||'', createdAt:r.created_at||'', updatedAt:r.updated_at||''}; };
 const fromItem = i => ({id:i.id, board_id:i.boardId||null, type:i.type, url:i.url, title:i.title, note:i.note,
-  tags:[...(i.tags||[]).filter(t=>!SYS(t)), ...(i.pinned?['pin']:[]), ...(i.task?['task:'+i.task]:[]), ...(i.due?['due:'+i.due]:[]), ...(i.color?['bg:'+i.color]:[]), ...(i.owner?['who:'+i.owner]:[]), ...(i.src?['src:'+i.src]:[])],
+  tags:[...(i.tags||[]).filter(t=>!SYS(t)), ...(i.pinned?['pin']:[]), ...(i.task?['task:'+i.task]:[]), ...(i.due?['due:'+i.due]:[]), ...(i.color?['bg:'+i.color]:[]), ...(i.owner?['who:'+i.owner]:[]), ...(i.src?['src:'+i.src]:[]), ...(i.site?['site:'+i.site]:[])],
   image_path:i.imagePath||null, embed_url:i.embedUrl||null, status:i.status||'active', source:i.source||null, created_at:i.createdAt||new Date().toISOString(), updated_at:i.updatedAt||new Date().toISOString()});
 const parseIcon = s => { if (s && s[0]==='{') { try { const o=JSON.parse(s); return {emoji:o.e||'', cover:o.c||''}; } catch(e){} } return {emoji: s && s!=='folder' && !/^[a-z-]+$/.test(s) ? s : '', cover:''}; };
 const toBoard = r => { const ic=parseIcon(r.icon); const oi=OLD_COLORS.indexOf(r.color); return {id:r.id, name:r.name, color: oi>=0 ? COLORS[oi] : r.color, emoji:ic.emoji, cover:ic.cover, order:r.sort, createdAt:r.created_at}; };
@@ -428,7 +453,7 @@ function itemCard(it){
     it.due?`<span class="due ${it.task==='done'?'':dueCls(it.due)}">${ico('calendar','ic xs')}${dueLabel(it.due)}</span>`:'',
     pg?`<span class="bdg prog ${pg.done===pg.all?'full':''}">${ico('square-check','ic xs')}เสร็จ ${pg.done}/${pg.all}</span>`:'',
   ].join('');
-  const meta = [!isNote?`<span>${hl(host(it.url))}</span>`:'', `<span>${fmtDate(it.createdAt)}</span>`, `<span class="bd">${esc(bName(it.boardId))}</span>`].filter(Boolean).join('');
+  const meta = [!isNote?`<span>${hl(it.site||host(it.url))}</span>`:'', `<span>${fmtDate(it.createdAt)}</span>`, `<span class="bd">${esc(bName(it.boardId))}</span>`].filter(Boolean).join('');
   const thumb = img ? `<div class="thumb" ${emb?`data-act="play" data-id="${esc(it.id)}"`:`data-act="zoom" data-id="${esc(it.id)}"`}><img src="${esc(img)}" alt="" loading="lazy" decoding="async">${emb?`<span class="play">${ico('play','ic')} ดูคลิป</span>`:''}</div>` : '';
   const vbtn = !img && emb && st!=='trashed' ? `<button class="vbtn" data-act="play" data-id="${esc(it.id)}">${ico('play','ic')}ดูตัวอย่าง</button>` : '';
   const body = it.note ? (isNote ? `<div class="nbody">${noteHtml(it, 8)}</div>` : `<p class="note">${hl(it.note)}</p>`) : '';
@@ -454,9 +479,10 @@ function capture(){
   const hasUrl = /https?:\/\//.test(S.draft);
   return `<form class="cap" id="qsForm">
     <label class="sr" for="qsText">ลิงก์หรือข้อความ</label>
-    <div class="caprow"><textarea id="qsText" rows="1" placeholder="วางลิงก์ หรือ จดอะไรก็ได้…" enterkeyhint="done">${esc(S.draft)}</textarea><button class="btn ac capbtn" type="submit" aria-label="บันทึก">${ico('plus')}<span>บันทึก</span></button></div>
+    <div class="caprow"><textarea id="qsText" rows="1" placeholder="วางลิงก์ หรือ จดอะไรก็ได้…" enterkeyhint="done">${esc(S.draft)}</textarea><label class="capcam" title="แนบรูปแคปหน้าจอ" aria-label="แนบรูป">${ico('image-plus')}<input type="file" accept="image/*" id="qsImg" hidden></label><button class="btn ac capbtn" type="submit" aria-label="บันทึก">${ico('plus')}<span>บันทึก</span></button></div>
     <div class="capx ${S.draft?'on':''}" id="capx">
       <input id="qsNote" class="qnote ${hasUrl?'':'hide'}" placeholder="จดสั้นๆ ว่าเกี่ยวกับอะไร เช่น AI ทำสไลด์" value="${esc(S.draftNote||'')}">
+      <span class="capimg ${S.capImg?'':'hide'}" id="capImg">${S.capImg?`<img src="${esc(S.capImgUrl||'')}" alt="">รูปแนบ <button type="button" data-act="capImgX" aria-label="เอารูปออก">${ico('x','ic xs')}</button>`:''}</span>
       <label class="sr" for="qsBoard">บอร์ด</label><select id="qsBoard">${boardOptions(sel)}</select>
     </div>
     <div class="quick">
@@ -519,7 +545,7 @@ function vBoards(){
   return `<div class="head"><h1>บอร์ด</h1><button class="btn p" data-act="newBoard">${ico('plus')}บอร์ดใหม่</button></div>
     <div class="boards">${boardsSorted().map(boardCard).join('')}</div>
     <div class="sec"><h2>มุมมองอื่น</h2></div>
-    <div class="chips" style="flex-wrap:wrap"><button class="chip" data-go="pinned">${ico('pin')}ปักหมุด</button><button class="chip" data-go="archive">${ico('archive')}เก็บถาวร</button><button class="chip" data-go="trash">${ico('trash-2')}ถังขยะ</button>${live().some(i=>!S.boards.has(i.boardId))?`<button class="chip" data-board="__none">ยังไม่จัดบอร์ด</button>`:''}<button class="chip" data-act="bulkAll">${ico('image')}ดึงรูปตัวอย่างให้ทุกรายการ</button><button class="chip" data-act="shortcut">${ico('smartphone')}ตั้งค่า Shortcut iPhone</button><button class="chip" data-act="theme">${ico(themeIco())}ธีม: ${themeName()}</button><button class="chip" data-act="logout">${ico('log-out')}ออกจากระบบ</button></div>`;
+    <div class="chips" style="flex-wrap:wrap"><button class="chip" data-go="pinned">${ico('pin')}ปักหมุด</button><button class="chip" data-go="archive">${ico('archive')}เก็บถาวร</button><button class="chip" data-go="trash">${ico('trash-2')}ถังขยะ</button>${live().some(i=>!S.boards.has(i.boardId))?`<button class="chip" data-board="__none">ยังไม่จัดบอร์ด</button>`:''}<button class="chip" data-act="retitleAll">${ico('refresh-cw')}ดึงชื่อจริงให้รายการเดิม</button><button class="chip" data-act="bulkAll">${ico('image')}ดึงรูปตัวอย่างให้ทุกรายการ</button><button class="chip" data-act="shortcut">${ico('smartphone')}ตั้งค่า Shortcut iPhone</button><button class="chip" data-act="theme">${ico(themeIco())}ธีม: ${themeName()}</button><button class="chip" data-act="logout">${ico('log-out')}ออกจากระบบ</button></div>`;
 }
 /* ----- tasks: open list / kanban / calendar ----- */
 function vTasks(){
@@ -844,7 +870,7 @@ async function parseAndSave(text, boardId, extra='', imgFile=null){
   }
   if (imgFile){ try { made[0].imagePath = await uploadImage(imgFile, made[0].id); } catch(e){ toast('อัปโหลดรูปไม่สำเร็จ แต่บันทึกลิงก์ไว้แล้ว'); } }
   for (const m of made) await save('items', m);
-  made.filter(m=>!m.imagePath).forEach(m=>fetchPreview(m).then(ok=>ok&&render()));
+  made.filter(m=>!m.imagePath || isGenericTitle(m)).forEach(m=>fetchPreview(m).then(ok=>{ ok&&render(); if (made.length===1 && isGenericTitle(S.items.get(m.id))) askTitle(m.id); }));
   return made.length;
 }
 function setStatus(id, status, msg){
@@ -904,6 +930,9 @@ document.addEventListener('click', e => {
   else if (a==='logout'){ try{ localStorage.removeItem(CACHE_KEY); }catch(e){} sb.auth.signOut(); }
   else if (a==='shortcut') dlgShortcut();
   else if (a==='bulkAll') bulkPreview(live());
+  else if (a==='retitleAll') retitleAll();
+  else if (a==='capImgX') setCapImg(null);
+  else if (a==='nbSkip') hideNameBar();
   else if (a==='bulkPrev'){ const v=S.view; bulkPreview(live().filter(i=> v.board==='__none' ? !S.boards.has(i.boardId) : i.boardId===v.board)); }
   else if (a==='fetchOne'){ const x=S.items.get(id); if(x){ noPreview.delete(x.id); toast('กำลังดึงรูป…'); fetchPreview(x).then(ok=>{ closeDlg(); render(); toast(ok?'ได้รูปตัวอย่างแล้ว':'ลิงก์นี้ไม่มีรูปตัวอย่างให้ดึง ลองแนบรูปเองแทน'); }); } }
   else if (a==='genToken') genToken();
@@ -928,7 +957,7 @@ document.addEventListener('submit', async e => {
   e.preventDefault();
   const f=e.target;
   if (f.id==='loginForm') return;
-  if (f.id==='qsForm'){ const n=await parseAndSave($('#qsText').value, $('#qsBoard').value, $('#qsNote').value); if(n){ S.draft=''; S.draftNote=''; const a=$('#qsText'), b=$('#qsNote'); if(a){ a.value=''; a.blur(); autoGrow(a); } if(b) b.value=''; $('#capx')?.classList.remove('on'); toast(`บันทึก ${n} รายการแล้ว`); } }
+  if (f.id==='qsForm'){ const n=await parseAndSave($('#qsText').value, $('#qsBoard').value, $('#qsNote').value, S.capImg||null); if(n){ setCapImg(null); S.draft=''; S.draftNote=''; const a=$('#qsText'), b=$('#qsNote'); if(a){ a.value=''; a.blur(); autoGrow(a); } if(b) b.value=''; $('#capx')?.classList.remove('on'); toast(`บันทึก ${n} รายการแล้ว`); } }
   else if (f.id==='dlgSave'){ const btn=$('#dsSubmit'); btn.disabled=true; btn.textContent='กำลังบันทึก…'; const n=await parseAndSave($('#dsText').value, $('#dsBoard').value, $('#dsNote').value, pendingImg instanceof File ? pendingImg : null); if(n){ closeDlg(); toast(`บันทึก ${n} รายการแล้ว`); } else { btn.disabled=false; btn.textContent='บันทึก'; } }
   else if (f.id==='dlgEdit'){ const it=S.items.get(f.dataset.id); if(!it) return; const btn=$('#deSubmit'); btn.disabled=true; btn.textContent='กำลังบันทึก…';
     const url=$('#deUrl')?.value.trim(); const next={...it, title:$('#deTitle').value.trim()||it.title, url: url??it.url, note:$('#deNote').value.trim(), boardId:$('#deBoard').value, pinned:$('#dePin').checked};
@@ -1084,5 +1113,42 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('change', e => { if (e.target.id==='tWho'){ S.view={...S.view, who:e.target.value}; render(); } });
 document.addEventListener('submit', e => { if (e.target.id==='dlgFollow'){ e.preventDefault(); saveFollow(e.target); } });
+
+
+/* ---------- names for links that gave none ---------- */
+function askTitle(id){
+  const it=S.items.get(id); if(!it) return;
+  let bar=$('#nameBar');
+  if (!bar){ bar=document.createElement('form'); bar.id='nameBar'; bar.className='namebar'; document.body.appendChild(bar); }
+  bar.dataset.id=id;
+  bar.innerHTML=`<div class="nbt">${ico('pencil','ic xs')}ตั้งชื่อลิงก์นี้ <small>${esc(clip(it.site||host(it.url),40))}</small></div><div class="nbr"><input id="nbIn" placeholder="เช่น เว็บ AI ทำสไลด์" autocomplete="off" enterkeyhint="done" aria-label="ชื่อรายการ"><button class="btn p" type="submit">บันทึก</button><button type="button" class="ib" data-act="nbSkip" aria-label="ข้าม">${ico('x')}</button></div>`;
+  $('#toast')?.classList.remove('on'); requestAnimationFrame(()=>bar.classList.add('on'));
+  clearTimeout(bar._t); bar._t=setTimeout(()=>{ if (document.activeElement?.id!=='nbIn' && !$('#nbIn')?.value) hideNameBar(); }, 25000);
+}
+function hideNameBar(){ const b=$('#nameBar'); if(b){ b.classList.remove('on'); clearTimeout(b._t); } }
+document.addEventListener('submit', e => { if (e.target.id!=='nameBar') return; e.preventDefault();
+  const it=S.items.get(e.target.dataset.id), v=$('#nbIn').value.trim(); hideNameBar();
+  if (it && v){ save('items', {...it, title:clip(v,120)}); toast('ตั้งชื่อแล้ว'); } });
+async function retitleAll(){
+  if (bulkRunning) return;
+  const todo = live().filter(i=>isGenericTitle(i) && metaWanted(i));
+  if (!todo.length){ toast('ทุกรายการมีชื่อแล้ว'); return; }
+  bulkRunning=true; const total=todo.length; let done=0, ok=0; todo.forEach(i=>noPreview.delete(i.id));
+  toast(`กำลังดึงชื่อ 0/${total}…`);
+  const worker = async () => { while (todo.length){ const it=todo.shift(); const before=S.items.get(it.id)?.title; await fetchPreview(it, true); if (S.items.get(it.id)?.title!==before) ok++; done++; if (done%4===0) render(); const t=$('#toast'); t.classList.add('on'); t.textContent=`กำลังดึงชื่อ ${done}/${total}…`; } };
+  await Promise.all([worker(), worker(), worker()]);
+  bulkRunning=false; render();
+  toast(ok ? `ได้ชื่อจริง ${ok} จาก ${total} รายการ` : `ยังดึงชื่อไม่ได้ (${total} รายการ) — ตั้งชื่อเองได้ที่ปุ่มแก้ไข`);
+}
+/* ---------- screenshot attached in the capture box ---------- */
+function setCapImg(f){
+  if (S.capImgUrl) URL.revokeObjectURL(S.capImgUrl);
+  S.capImg=f||null; S.capImgUrl = f ? URL.createObjectURL(f) : '';
+  const el=$('#capImg'); if(!el) return;
+  el.classList.toggle('hide', !f);
+  el.innerHTML = f ? `<img src="${esc(S.capImgUrl)}" alt="">รูปแนบ <button type="button" data-act="capImgX" aria-label="เอารูปออก">${ico('x','ic xs')}</button>` : '';
+  if (f) $('#capx')?.classList.add('on');
+}
+document.addEventListener('change', e => { if (e.target.id==='qsImg' && e.target.files[0]){ setCapImg(e.target.files[0]); e.target.value=''; } });
 
 }
