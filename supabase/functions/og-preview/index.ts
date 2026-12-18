@@ -1,7 +1,7 @@
 // KeepMe — og-preview
 // Reads a link's preview (title, caption, page name, image, playable video URL).
 // Body: { url, id, meta_only? }   Auth: the signed-in user's JWT (RLS applies).
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.4";
+import { createClient } from "npm:@supabase/supabase-js@2";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -47,6 +47,10 @@ async function readPage(url: string) {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  try { return await handle(req); } catch (e) { return json({ ok: false, error: String(e) }, 500); }
+});
+
+async function handle(req: Request): Promise<Response> {
   const auth = req.headers.get("Authorization") || "";
   const key = req.headers.get("apikey") || Deno.env.get("SUPABASE_ANON_KEY") || "";
   const sb = createClient(Deno.env.get("SUPABASE_URL")!, key, { global: { headers: { Authorization: auth } } });
@@ -94,4 +98,4 @@ Deno.serve(async (req) => {
   if (embed) patch.embed_url = embed;
   if (Object.keys(patch).length) await sb.from("items").update(patch).eq("id", id);
   return json(out);
-});
+}
