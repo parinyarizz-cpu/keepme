@@ -1043,7 +1043,12 @@ function start(){
   });
 }
 start();
-if ('serviceWorker' in navigator && location.protocol==='https:') navigator.serviceWorker.register('sw.js').catch(()=>{});
+if ('serviceWorker' in navigator && location.protocol==='https:'){
+  navigator.serviceWorker.register('sw.js').then(reg=>{ document.addEventListener('visibilitychange', ()=>{ if (!document.hidden) reg.update().catch(()=>{}); }); }).catch(()=>{});
+  // a new version took over: reload once so it shows now (not while typing)
+  let reloaded=false;
+  navigator.serviceWorker.addEventListener('controllerchange', ()=>{ if (reloaded) return; reloaded=true; const busy = ED || /INPUT|TEXTAREA/.test(document.activeElement?.tagName||''); if (!busy) location.reload(); });
+}
 
 /* ---------- theme (auto follows iPhone setting) ---------- */
 function getTheme(){ try { return localStorage.getItem('keepme-theme')||'auto'; } catch(e){ return 'auto'; } }
