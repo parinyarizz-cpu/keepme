@@ -1,6 +1,6 @@
 /* KeepMe service worker: open the app instantly, refresh in the background */
-const V = 'keepme-v5';
-const SHELL = ['./', 'index.html', 'app.js?v=5', 'icons.js?v=5', 'config.js?v=5', 'manifest.webmanifest', 'icon-180.png',
+const V = 'keepme-v6';
+const SHELL = ['./', 'index.html', 'app.js?v=6', 'icons.js?v=6', 'config.js?v=6', 'manifest.webmanifest', 'icon-180.png',
   'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(V).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V).map(k => caches.delete(k)))).then(() => self.clients.claim())); });

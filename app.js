@@ -18,7 +18,7 @@ function guessEmoji(name){
 const bEmoji = b => b?.emoji || guessEmoji(b?.name);
 const bMark = b => `<i class="em" aria-hidden="true">${esc(b ? bEmoji(b) : '📥')}</i>`;
 const PAGE = 24;
-const S = { items: new Map(), boards: new Map(), view: {name:'home'}, q: '', limit: PAGE, mode: 'wait', draft: '', draftNote: '', thumbs: {}, pending: new Set(), cal: null, lastLoad: 0 };
+const S = { items: new Map(), boards: new Map(), view: {name:'home'}, q: '', limit: PAGE, mode: 'wait', draft: '', draftNote: '', thumbs: {}, pending: new Set(), dels: new Set(), cal: null, lastLoad: 0 };
 const CFG = window.KEEPME_CONFIG || {};
 const sb = window.supabase?.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY, { auth: { persistSession: true, autoRefreshToken: true } });
 let USER = null;
@@ -192,23 +192,48 @@ const dueInText = s => { const m=TOK_RE.exec(s||''); return m ? fixYear(+m[1], +
 
 /* ---------- checklist lines ---------- */
 const CB_RE = /^(\s*)([☐☑])\s?(.*)$/;
+const OWN_RE = /👤\s*([^@\n🔗]+?)\s*(?=@\d|\[\[|🔗|$)/;
+const ownerIn = s => ((OWN_RE.exec(s||'')||[])[1]||'').trim();
+const cleanTask = s => (s||'').replace(TOK_RE,'').replace(OWN_RE,'').replace(/🔗/g,'').replace(/\s+/g,' ').trim();
 function checkLines(note){
-  const out=[]; (note||'').split('\n').forEach((l,i)=>{ const m=CB_RE.exec(l); if(m && m[3].trim()) out.push({i, done:m[2]==='☑', text:m[3], due:dueInText(m[3])}); });
+  const out=[]; (note||'').split('\n').forEach((l,i)=>{ const m=CB_RE.exec(l); if(m && m[3].trim()) out.push({i, done:m[2]==='☑', text:m[3], due:dueInText(m[3]), linked:/🔗/.test(m[3])}); });
   return out;
 }
+const isMeeting = it => { if (!it || it.type!=='note' || it.task) return false; const b=S.boards.get(it.boardId); return (b && b.name==='ประชุม') || /^📅/.test(it.note||''); };
 const progress = it => { const c=checkLines(it.note); return c.length ? {done:c.filter(x=>x.done).length, all:c.length} : null; };
 function toggleLine(id, i){
   const it=S.items.get(id); if(!it) return;
   const ls=(it.note||'').split('\n'); const m=CB_RE.exec(ls[i]||''); if(!m) return;
   ls[i] = m[1] + (m[2]==='☐'?'☑':'☐') + ' ' + m[3];
   save('items', {...it, note: ls.join('\n')});
+  if (/🔗/.test(m[3])){ const tk=live().find(x=>x.src===id && x.title===cleanTask(m[3])); if (tk) save('items', {...tk, task: m[2]==='☐'?'done':'todo'}, true); }
+}
+/* a meeting line becomes a tracked task (once — no duplicates) */
+function promote(id, i){
+  const it=S.items.get(id); if(!it) return;
+  const ls=(it.note||'').split('\n'); const m=CB_RE.exec(ls[i]||''); if(!m) return;
+  const title=cleanTask(m[3])||'งาน';
+  let tk=live().find(x=>x.src===id && x.title===title);
+  if (!tk){ tk={id:uid('n'), type:'note', url:'', title, note:'', tags:[], boardId:it.boardId, status:'active', source:APP, imagePath:'', pinned:false, color:'',
+      task: m[2]==='☑'?'done':'todo', due:dueInText(m[3]), owner:ownerIn(m[3]), src:id, createdAt:new Date().toISOString()};
+    save('items', tk, true); }
+  if (!/🔗/.test(m[3])){ ls[i]=ls[i].replace(/\s*$/,' 🔗'); save('items', {...it, note:ls.join('\n')}, true); }
+  render(); dlgFollow(tk.id);
+}
+/* keep the meeting's checkbox in step with its tracked task */
+function syncSrcLine(tk){
+  const src=tk?.src && S.items.get(tk.src); if(!src) return;
+  const ls=(src.note||'').split('\n'); let ch=false; const want=tk.task==='done'?'☑':'☐';
+  ls.forEach((l,k)=>{ const m=CB_RE.exec(l); if(m && /🔗/.test(m[3]) && cleanTask(m[3])===tk.title && m[2]!==want){ ls[k]=m[1]+want+' '+m[3]; ch=true; } });
+  if (ch) save('items', {...src, note:ls.join('\n')}, true);
 }
 /* all open/closed tasks: checklist lines + task items */
 function allTasks(includeDone){
   const out=[];
   live().forEach(it=>{
-    checkLines(it.note).forEach(c=>{ if(includeDone || !c.done) out.push({kind:'line', it, i:c.i, text:c.text.replace(TOK_RE,'').trim()||'(ไม่มีข้อความ)', done:c.done, due:c.due||''}); });
-    if (it.task && (includeDone || it.task!=='done')) out.push({kind:'item', it, text:it.title||'งาน', done:it.task==='done', due:it.due||''});
+    const mt=isMeeting(it);
+    checkLines(it.note).forEach(c=>{ if(c.linked) return; if(includeDone || !c.done) out.push({kind:'line', it, i:c.i, text:cleanTask(c.text)||'(ไม่มีข้อความ)', done:c.done, due:c.due||'', owner:ownerIn(c.text), meeting:mt}); });
+    if (it.task && (includeDone || it.task!=='done')) out.push({kind:'item', it, text:it.title||'งาน', done:it.task==='done', due:it.due||'', owner:it.owner||'', src:it.src||'', meeting:!!it.src});
   });
   return out;
 }
@@ -221,21 +246,21 @@ function saveCache(){
   clearTimeout(cacheT);
   cacheT = setTimeout(()=>{ try {
     const now=Date.now(), th={}; Object.entries(S.thumbs).forEach(([k,v])=>{ if(v && typeof v==='object' && v.x>now+36e5) th[k]=v; });
-    localStorage.setItem(CACHE_KEY, JSON.stringify({uid:USER?.id||S.cacheUid||'', boards:[...S.boards.values()], items:[...S.items.values()], thumbs:th, pending:[...S.pending]}));
+    localStorage.setItem(CACHE_KEY, JSON.stringify({uid:USER?.id||S.cacheUid||'', boards:[...S.boards.values()], items:[...S.items.values()], thumbs:th, pending:[...S.pending], dels:[...S.dels]}));
   } catch(e){} }, 400);
 }
 function readCache(){
   try { const c=JSON.parse(localStorage.getItem(CACHE_KEY)||'null'); if(!c) return false;
-    S.cacheUid=c.uid; S.boards=new Map(c.boards.map(b=>[b.id,b])); S.items=new Map(c.items.map(i=>[i.id,i])); S.thumbs=c.thumbs||{}; S.pending=new Set(c.pending||[]);
+    S.cacheUid=c.uid; S.boards=new Map(c.boards.map(b=>[b.id,b])); S.items=new Map(c.items.map(i=>[i.id,i])); S.thumbs=c.thumbs||{}; S.pending=new Set(c.pending||[]); S.dels=new Set(c.dels||[]);
     S.mode='ready'; return true; } catch(e){ return false; }
 }
 
 /* ---------- data: Supabase ---------- */
-const SYS = t => t==='pin' || /^(task|due|bg):/.test(t);
+const SYS = t => t==='pin' || /^(task|due|bg|who|src):/.test(t);
 const toItem = r => { const tg=r.tags||[]; const get=p=>(tg.find(t=>t.startsWith(p))||'').slice(p.length);
-  return {id:r.id, boardId:r.board_id||'', type:r.type||'link', url:r.url||'', title:r.title||'', note:r.note||'', tags:tg.filter(t=>!SYS(t)), pinned:tg.includes('pin'), task:get('task:'), due:get('due:'), color:get('bg:'), imagePath:r.image_path||'', embedUrl:r.embed_url||'', status:r.status||'active', source:r.source||'', createdAt:r.created_at||'', updatedAt:r.updated_at||''}; };
+  return {id:r.id, boardId:r.board_id||'', type:r.type||'link', url:r.url||'', title:r.title||'', note:r.note||'', tags:tg.filter(t=>!SYS(t)), pinned:tg.includes('pin'), task:get('task:'), due:get('due:'), color:get('bg:'), owner:get('who:'), src:get('src:'), imagePath:r.image_path||'', embedUrl:r.embed_url||'', status:r.status||'active', source:r.source||'', createdAt:r.created_at||'', updatedAt:r.updated_at||''}; };
 const fromItem = i => ({id:i.id, board_id:i.boardId||null, type:i.type, url:i.url, title:i.title, note:i.note,
-  tags:[...(i.tags||[]).filter(t=>!SYS(t)), ...(i.pinned?['pin']:[]), ...(i.task?['task:'+i.task]:[]), ...(i.due?['due:'+i.due]:[]), ...(i.color?['bg:'+i.color]:[])],
+  tags:[...(i.tags||[]).filter(t=>!SYS(t)), ...(i.pinned?['pin']:[]), ...(i.task?['task:'+i.task]:[]), ...(i.due?['due:'+i.due]:[]), ...(i.color?['bg:'+i.color]:[]), ...(i.owner?['who:'+i.owner]:[]), ...(i.src?['src:'+i.src]:[])],
   image_path:i.imagePath||null, embed_url:i.embedUrl||null, status:i.status||'active', source:i.source||null, created_at:i.createdAt||new Date().toISOString(), updated_at:i.updatedAt||new Date().toISOString()});
 const parseIcon = s => { if (s && s[0]==='{') { try { const o=JSON.parse(s); return {emoji:o.e||'', cover:o.c||''}; } catch(e){} } return {emoji: s && s!=='folder' && !/^[a-z-]+$/.test(s) ? s : '', cover:''}; };
 const toBoard = r => { const ic=parseIcon(r.icon); const oi=OLD_COLORS.indexOf(r.color); return {id:r.id, name:r.name, color: oi>=0 ? COLORS[oi] : r.color, emoji:ic.emoji, cover:ic.cover, order:r.sort, createdAt:r.created_at}; };
@@ -251,6 +276,9 @@ async function loadAll(){
   const local = S.items;
   S.boards = new Map(bi.data.map(r=>[r.id,toBoard(r)]));
   S.items = new Map(it.data.map(r=>[r.id,toItem(r)]));
+  // deletes made offline: keep them gone, and send them again
+  for (const k of S.dels){ const [col,id]=k.split('|'); (col==='boards'?S.boards:S.items).delete(id); }
+  flushDels();
   // keep edits that never reached the server, and send them again
   for (const id of [...S.pending]){ const l=local.get(id); if(l){ S.items.set(id,l); push('items', l); } else S.pending.delete(id); }
   S.mode='ready'; setSync('ok','ซิงก์ทุกเครื่องแล้ว'); saveCache(); render(); loadThumbs(); shrinkOldImages();
@@ -265,7 +293,7 @@ async function push(col, obj){
   saveCache(); return true;
 }
 let retryT;
-function scheduleRetry(){ clearTimeout(retryT); retryT=setTimeout(()=>{ [...S.pending].forEach(id=>{ const it=S.items.get(id); if(it) push('items', it); else S.pending.delete(id); }); }, 8000); }
+function scheduleRetry(){ clearTimeout(retryT); retryT=setTimeout(()=>{ if (S.dels.size) flushDels(); [...S.pending].forEach(id=>{ const it=S.items.get(id); if(it) push('items', it); else S.pending.delete(id); }); }, 8000); }
 addEventListener('online', scheduleRetry);
 async function save(col, obj, quiet){
   if (col==='items') obj = {...obj, updatedAt:new Date().toISOString()};
@@ -275,10 +303,17 @@ async function save(col, obj, quiet){
 }
 async function remove(col, id){
   const it = col==='items' ? S.items.get(id) : null;
-  (col==='items'?S.items:S.boards).delete(id); S.pending.delete(id); saveCache(); render();
-  const { error } = await sb.from(col).delete().eq('id', id);
-  if (error){ toast('ลบไม่สำเร็จ ลองอีกครั้ง'); return; }
+  (col==='items'?S.items:S.boards).delete(id); S.pending.delete(id);
+  const key=col+'|'+id; S.dels.add(key); saveCache(); render();
+  let error; try { ({ error } = await sb.from(col).delete().eq('id', id)); } catch(e){ error=e; }
+  if (error){ setSync('err','ลบในเครื่องแล้ว — จะลบบนเซิร์ฟเวอร์เมื่อออนไลน์'); scheduleRetry(); return; }
+  S.dels.delete(key); saveCache();
   if (it?.imagePath) sb.storage.from('images').remove([it.imagePath]);
+}
+async function flushDels(){
+  for (const key of [...S.dels]){ const [col,id]=key.split('|');
+    try { const { error } = await sb.from(col).delete().eq('id', id); if (!error){ S.dels.delete(key); saveCache(); } } catch(e){} }
+  if (!S.dels.size && !S.pending.size) setSync('ok','ซิงก์ทุกเครื่องแล้ว');
 }
 async function loadThumbs(){
   const now=Date.now();
@@ -381,7 +416,7 @@ function boardCard(b){
   if (cv) return `<button class="bcard" data-board="${esc(b.id)}"><div class="cover one"><img src="${esc(cv)}" alt="" loading="lazy" decoding="async"></div><h3>${bMark(b)}${esc(b.name)}</h3><p>${its.length} รายการ${its[0]?' · ล่าสุด '+fmtDate(its[0].createdAt):''}</p></button>`;
   return `<button class="bcard" data-board="${esc(b.id)}"><div class="cover">${cov}</div><h3>${bMark(b)}${esc(b.name)}</h3><p>${its.length} รายการ${its[0]?' · ล่าสุด '+fmtDate(its[0].createdAt):''}</p></button>`;
 }
-const TASK_N = {todo:'ต้องทำ', doing:'กำลังทำ', done:'เสร็จ'};
+const TASK_N = {todo:'ต้องทำ', doing:'กำลังทำ', wait:'รอ/ติดขัด', done:'เสร็จ'};
 function itemCard(it){
   const s=src(it), url=safeUrl(it.url), st=it.status||'active', emb=embedOf(url, it.embedUrl), img = thumbOf(it.imagePath) || ytThumb(url);
   const isNote = it.type==='note';
@@ -434,7 +469,7 @@ function capture(){
 function taskRow(t, showSrc=true){
   const key = t.kind==='line' ? `data-act="tick" data-id="${esc(t.it.id)}" data-i="${t.i}"` : `data-act="tickItem" data-id="${esc(t.it.id)}"`;
   return `<div class="trow ${t.done?'done':''}"><button type="button" class="cb" ${key} aria-label="${t.done?'ยกเลิกติ๊ก':'ติ๊กว่าเสร็จ'}">${ico(t.done?'square-check':'square')}</button>
-    <div class="tx"><div class="tt">${inlineFmt(t.text)}</div>${showSrc||t.due?`<div class="ts">${t.due?`<span class="due ${t.done?'':dueCls(t.due)}">${ico('calendar','ic xs')}${dueLabel(t.due)}</span>`:''}${showSrc&&t.kind==='line'?`<button type="button" class="from" data-act="open" data-id="${esc(t.it.id)}">${esc(t.it.title||'โน้ต')}</button>`:''}${t.kind==='item'?`<button type="button" class="from" data-act="open" data-id="${esc(t.it.id)}">เปิดงาน</button>`:''}</div>`:''}</div>
+    <div class="tx"><div class="tt">${inlineFmt(t.text)}</div><div class="ts">${t.due?`<span class="due ${t.done?'':dueCls(t.due)}">${ico('calendar','ic xs')}${dueLabel(t.due)}</span>`:''}${t.kind==='item'&&!t.done&&t.it.task&&t.it.task!=='todo'?`<span class="bdg st-${esc(t.it.task)}">${TASK_N[t.it.task]||''}</span>`:''}${t.owner?`<span class="own">👤 ${esc(t.owner)}</span>`:''}${showSrc&&t.kind==='line'?`<button type="button" class="from" data-act="open" data-id="${esc(t.it.id)}">${t.meeting?'📝 ':''}${esc(t.it.title||'โน้ต')}</button>`:''}${t.kind==='item'&&t.src&&S.items.has(t.src)?`<button type="button" class="from" data-act="open" data-id="${esc(t.src)}">📝 ดูต้นฉบับประชุม</button>`:''}${t.kind==='item'&&!t.src?`<button type="button" class="from" data-act="open" data-id="${esc(t.it.id)}">เปิดงาน</button>`:''}${!t.done?`<button type="button" class="fu" data-act="follow" data-id="${esc(t.it.id)}" ${t.kind==='line'?`data-i="${t.i}"`:''}>${ico('list-todo','ic xs')}ติดตาม</button>`:''}</div></div>
     ${t.due && !t.done ? `<button type="button" class="ics" data-act="ics" data-id="${esc(t.it.id)}" ${t.kind==='line'?`data-i="${t.i}"`:''} aria-label="เพิ่มลงปฏิทิน" title="เพิ่มลงปฏิทิน">${ico('calendar-plus')}</button>`:''}</div>`;
 }
 function miniCard(it){
@@ -453,6 +488,7 @@ function vHome(){
   return `<div class="hero"><b>${greet}</b><small>${sub}</small></div>${capture()}
     ${pinned.length?`<div class="sec"><h2>${ico('pin')}ปักหมุด</h2><button class="btn g" data-go="pinned">ดูทั้งหมด ${ico('chevron-right')}</button></div><div class="hrow">${pinned.slice(0,12).map(miniCard).join('')}</div>`:''}
     ${tasks.length?`<div class="sec"><h2>${ico('square-check')}งานวันนี้/ใกล้ครบ</h2><button class="btn g" data-go="tasks">งานทั้งหมด ${ico('chevron-right')}</button></div><div class="tlist">${tasks.slice(0,6).map(x=>taskRow(x)).join('')}</div>${tasks.length>6?`<p class="hint" style="margin-top:6px">และอีก ${tasks.length-6} งาน</p>`:''}`:''}
+    ${(()=>{ const ms=meetings().slice(0,3); return ms.length?`<div class="sec"><h2>${ico('notebook-pen')}ประชุมล่าสุด</h2><button class="btn g" data-act="goMeet">ทั้งหมด ${ico('chevron-right')}</button></div><div class="mlist">${ms.map(meetRow).join('')}</div>`:''; })()}
     ${un?`<button class="unsorted" data-board="__none">${ico('inbox')}<span><b>ยังไม่จัดบอร์ด ${un} รายการ</b><small>แตะเพื่อจัดเข้าบอร์ด</small></span><em>จัดเลย ${ico('chevron-right','ic xs')}</em></button>`:''}
     <div class="sec"><h2>${ico('clock')}ล่าสุด</h2><button class="btn g" data-go="all">ดูทั้งหมด ${ico('chevron-right')}</button></div>
     ${itemGrid(recent)}
@@ -488,13 +524,23 @@ function vBoards(){
 /* ----- tasks: open list / kanban / calendar ----- */
 function vTasks(){
   const tab = S.view.tab || 'open';
-  const tabs = [['open','งานค้าง','list-todo'],['kanban','คานบัน','columns-3'],['cal','ปฏิทิน','calendar']];
+  const tabs = [['open','งานค้าง','list-todo'],['kanban','คานบัน','columns-3'],['cal','ปฏิทิน','calendar'],['meet','ประชุม','notebook-pen']];
   const head = `<div class="head"><h1>งาน</h1><button class="btn p" data-act="newTask">${ico('plus')}งานใหม่</button></div>
     <div class="seg">${tabs.map(([k,n,i])=>`<button class="${tab===k?'on':''}" data-tab="${k}">${ico(i)}${n}</button>`).join('')}</div>`;
   if (tab==='kanban') return head + vKanban();
   if (tab==='cal') return head + vCal();
-  const ts = allTasks(false).filter(x=>matches(x.it) || x.text.toLowerCase().includes(S.q.toLowerCase()));
+  if (tab==='meet') return head + vMeetings();
   const t=today(), tm=addDays(t,1), wk=addDays(t,7);
+  const tf=S.view.tf||'all', who=S.view.who||'';
+  const owners=[...new Set(allTasks(true).map(x=>x.owner).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'th'));
+  let ts = (tf==='done' ? allTasks(true).filter(x=>x.done) : allTasks(false)).filter(x=>matches(x.it) || x.text.toLowerCase().includes(S.q.toLowerCase()));
+  if (tf==='meet') ts=ts.filter(x=>x.meeting);
+  if (tf==='late') ts=ts.filter(x=>x.due && x.due<t);
+  if (tf==='wait') ts=ts.filter(x=>x.kind==='item' && x.it.task==='wait');
+  if (who) ts=ts.filter(x=>x.owner===who);
+  const TF=[['all','ทั้งหมด'],['meet','จากประชุม'],['late','เลยกำหนด'],['wait','รอ/ติดขัด'],['done','เสร็จแล้ว']];
+  const filt = `<div class="tfil"><div class="chips">${TF.map(([k,n])=>`<button class="chip ${tf===k?'on':''}" data-tf="${k}">${n}</button>`).join('')}</div>${owners.length?`<label class="whosel">👤<select id="tWho" aria-label="ผู้รับผิดชอบ"><option value="">ทุกคน</option>${owners.map(o=>`<option ${o===who?'selected':''}>${esc(o)}</option>`).join('')}</select></label>`:''}</div>`;
+  if (tf==='done') return head + filt + (ts.length ? `<div class="tlist">${ts.sort((a,b)=>(b.it.updatedAt||'').localeCompare(a.it.updatedAt||'')).slice(0,100).map(x=>taskRow(x)).join('')}</div>` : `<p class="hint">ยังไม่มีงานที่เสร็จ</p>`);
   const groups = [
     ['เลยกำหนด', x=>x.due && x.due<t, 'late'],
     ['วันนี้', x=>x.due===t, 'now'],
@@ -503,18 +549,18 @@ function vTasks(){
     ['ภายหลัง', x=>x.due>wk, ''],
     ['ไม่มีกำหนด', x=>!x.due, ''],
   ];
-  if (!ts.length) return head + `<div class="empty-st">${ico('party-popper')}<h3>ไม่มีงานค้าง</h3><div>พิมพ์ ☐ ในโน้ต หรือกด "งานใหม่" เพื่อเพิ่มงาน</div></div>`;
-  return head + groups.map(([n,f,c])=>{ const g=ts.filter(f).sort((a,b)=>(a.due||'').localeCompare(b.due||'')); return g.length?`<div class="tgroup ${c}"><h3>${n} <em>${g.length}</em></h3><div class="tlist">${g.map(x=>taskRow(x)).join('')}</div></div>`:''; }).join('')
-    + `<p class="hint" style="margin-top:18px">งานมาจาก 2 ที่: ช่องติ๊ก ☐ ในโน้ตทุกอัน และงานที่สร้างจากปุ่ม "งานใหม่" · ใส่วันด้วยการพิมพ์ @พรุ่งนี้ @ศุกร์ หรือ @25/12</p>`;
+  if (!ts.length) return head + filt + `<div class="empty-st">${ico('party-popper')}<h3>ไม่มีงานค้าง</h3><div>พิมพ์ ☐ ในโน้ต หรือกด "งานใหม่" เพื่อเพิ่มงาน</div></div>`;
+  return head + filt + groups.map(([n,f,c])=>{ const g=ts.filter(f).sort((a,b)=>(a.due||'').localeCompare(b.due||'')); return g.length?`<div class="tgroup ${c}"><h3>${n} <em>${g.length}</em></h3><div class="tlist">${g.map(x=>taskRow(x)).join('')}</div></div>`:''; }).join('')
+    + `<p class="hint" style="margin-top:18px">งานมาจาก 2 ที่: ช่องติ๊ก ☐ ในโน้ตทุกอัน และงานที่สร้างจากปุ่ม "งานใหม่" · ใส่วันด้วย @พรุ่งนี้ @ศุกร์ หรือ @25/12 · ใส่ผู้รับผิดชอบด้วย 👤ชื่อ</p>`;
 }
 function vKanban(){
   const its = live().filter(i=>i.task).filter(matches);
-  const cols = ['todo','doing','done'];
+  const cols = ['todo','doing','wait','done'];
   return `<div class="kan">${cols.map((c,ci)=>{ const list=its.filter(i=>i.task===c).sort((a,b)=>(a.due||'9').localeCompare(b.due||'9')||byTouched(a,b));
     return `<section class="kcol st-${c}"><h3>${TASK_N[c]} <em>${list.length}</em></h3>
       ${list.map(it=>{ const pg=progress(it); return `<div class="kcard ${it.color?'nc-'+esc(it.color):''}"><button class="kt" data-act="open" data-id="${esc(it.id)}">${esc(it.title||'งาน')}</button>
         <div class="badges">${it.due?`<span class="due ${c==='done'?'':dueCls(it.due)}">${ico('calendar','ic xs')}${dueLabel(it.due)}</span>`:''}${pg?`<span class="bdg prog ${pg.done===pg.all?'full':''}">เสร็จ ${pg.done}/${pg.all}</span>`:''}${it.boardId?`<span class="bdg">${esc(bName(it.boardId))}</span>`:''}</div>
-        <div class="kmv">${ci>0?`<button data-act="move" data-id="${esc(it.id)}" data-to="${cols[ci-1]}">${ico('chevron-left','ic xs')}${TASK_N[cols[ci-1]]}</button>`:'<span></span>'}${ci<2?`<button data-act="move" data-id="${esc(it.id)}" data-to="${cols[ci+1]}">${TASK_N[cols[ci+1]]}${ico('chevron-right','ic xs')}</button>`:''}</div></div>`; }).join('') || `<div class="kempty">ว่าง</div>`}
+        <div class="kmv">${ci>0?`<button data-act="move" data-id="${esc(it.id)}" data-to="${cols[ci-1]}">${ico('chevron-left','ic xs')}${TASK_N[cols[ci-1]]}</button>`:'<span></span>'}${ci<cols.length-1?`<button data-act="move" data-id="${esc(it.id)}" data-to="${cols[ci+1]}">${TASK_N[cols[ci+1]]}${ico('chevron-right','ic xs')}</button>`:''}</div></div>`; }).join('') || `<div class="kempty">ว่าง</div>`}
       ${c==='todo'?`<button class="kadd" data-act="newTask">${ico('plus','ic xs')}งานใหม่</button>`:''}</section>`; }).join('')}</div>
     <p class="hint">คานบันแสดงโน้ตหรืองานที่ตั้งสถานะไว้ · ตั้งสถานะได้ในหน้าแก้ไขโน้ต</p>`;
 }
@@ -623,7 +669,7 @@ function dlgZoom(id){
 let ED = null; // {id, created, timer, pop}
 function meetingTemplate(){
   const d=new Date();
-  return `📅 ${d.toLocaleDateString('th-TH',{weekday:'long',day:'numeric',month:'long',year:'numeric'})} · ${pad(d.getHours())}:${pad(d.getMinutes())}\n👥 ผู้เข้าร่วม: \n\n## วาระ\n• \n\n## บันทึก / มติ\n• \n\n## งานที่ต้องทำ\n☐ `;
+  return `📅 ${d.toLocaleDateString('th-TH',{weekday:'long',day:'numeric',month:'long',year:'numeric'})} · ${pad(d.getHours())}:${pad(d.getMinutes())}\n👥 ผู้เข้าร่วม: \n\n## วาระ\n• \n\n## บันทึก / อภิปราย\n• \n\n## ข้อเสนอแนะ\n• \n\n## มติที่ประชุม\n• \n\n## งานที่ต้องทำ (☐ งาน 👤ผู้รับผิดชอบ @วันส่ง)\n☐ `;
 }
 function ensureBoard(name, color){
   let b=[...S.boards.values()].find(x=>x.name===name);
@@ -645,6 +691,7 @@ function dlgNote(id, preset){
     <div class="nmeta">
       <label><span class="sr">บอร์ด</span><select id="nBoard">${boardOptions(d.boardId)}</select></label>
       <label><span class="sr">สถานะ</span><select id="nTask"><option value="">ไม่ใช่งาน</option>${Object.entries(TASK_N).map(([k,n])=>`<option value="${k}" ${d.task===k?'selected':''}>${n}</option>`).join('')}</select></label>
+      <label class="nwho ${d.task?'':'hide'}"><span class="sr">ผู้รับผิดชอบ</span>👤<input id="nWho" value="${esc(d.owner||'')}" placeholder="ผู้รับผิดชอบ" autocomplete="off"></label>
       <label class="ndue"><span class="sr">ครบกำหนด</span>${ico('calendar','ic xs')}<input type="date" id="nDue" value="${esc(d.due||'')}"></label>
       ${ncRow}
       <button type="button" class="ib ${d.due?'':'hide'}" id="nIcs" data-act="ics" data-id="${esc(d.id)}" aria-label="เพิ่มลงปฏิทิน iPhone" title="เพิ่มลงปฏิทิน">${ico('calendar-plus')}</button>
@@ -653,11 +700,13 @@ function dlgNote(id, preset){
       <button type="button" data-ins="☐ ">${ico('square-check','ic xs')}ช่องติ๊ก</button>
       <button type="button" data-ins="• ">${ico('list','ic xs')}รายการ</button>
       <button type="button" data-ins="@">${ico('calendar','ic xs')}@วันที่</button>
+      <button type="button" data-ins="👤">👤 ผู้รับผิดชอบ</button>
       <button type="button" data-ins="[[">${ico('link-2','ic xs')}โยงโน้ต</button>
       <button type="button" data-ins="/">/ แทรก</button>
     </div>
     <div class="pop" id="nPop" hidden></div>
     <textarea id="nBody" class="nbody-in" placeholder="พิมพ์ได้เลย… พิมพ์ / เพื่อแทรก · ☐ ช่องติ๊ก · @พรุ่งนี้ ใส่วัน · [[ โยงโน้ตอื่น">${esc(d.note)}</textarea>
+    ${(()=>{ const tr = it ? live().filter(x=>x.src===it.id && x.task) : []; return tr.length ? `<div class="backs"><b>${ico('list-todo','ic xs')}งานที่ติดตามจากการประชุมนี้</b>${tr.map(x=>`<button type="button" class="wl" data-act="follow" data-id="${esc(x.id)}">${esc(x.title)} · ${TASK_N[x.task]||''}${x.owner?' · 👤'+esc(x.owner):''}</button>`).join('')}</div>` : ''; })()}
     ${backs.length?`<div class="backs"><b>${ico('link-2','ic xs')}โน้ตที่โยงมาหาอันนี้</b>${backs.map(b=>`<button type="button" class="wl" data-act="open" data-id="${esc(b.id)}">${esc(b.title)}</button>`).join('')}</div>`:''}
   </div>`, ()=>{ const t=$('#nBody'); autoGrow2(t); if(focus==='title'){ const ti=$('#nTitle'); ti.focus(); ti.setSelectionRange(ti.value.length, ti.value.length); } else if(!it){ t.focus(); t.setSelectionRange(t.value.length,t.value.length); } }, 'full'+(d.color?' nc-'+d.color:''));
 }
@@ -666,7 +715,7 @@ function noteState(){
   const b = ED.base, cur = S.items.get(ED.id) || b;
   const body = normalizeText($('#nBody').value);
   const title = $('#nTitle').value.trim() || (body.split('\n').find(l=>l.trim())||'').replace(/^[☐☑•#\s]+/,'').slice(0,80);
-  return {...cur, title, note: body, boardId:$('#nBoard').value, task:$('#nTask').value, due:$('#nDue').value, pinned:$('#nPin').classList.contains('on'), color:$('#nCol .on')?.dataset.nc||''};
+  return {...cur, title, note: body, boardId:$('#nBoard').value, task:$('#nTask').value, due:$('#nDue').value, pinned:$('#nPin').classList.contains('on'), owner:$('#nWho').value.trim(), color:$('#nCol .on')?.dataset.nc||''};
 }
 function noteEmpty(n){ return !n.title && !n.note.replace(/[☐☑•\s]/g,'').trim(); }
 function queueNote(){ if(!ED) return; clearTimeout(ED.timer); $('#nSaved').textContent='กำลังพิมพ์…'; ED.timer=setTimeout(flushNote, 700); }
@@ -674,9 +723,9 @@ async function flushNote(){
   if (!ED) return; clearTimeout(ED.timer);
   const n = noteState(); const old = S.items.get(ED.id);
   if (!ED.created && noteEmpty(n)) { $('#nSaved') && ($('#nSaved').textContent=''); return; }
-  if (old && ['title','note','boardId','task','due','pinned','color'].every(k=>(old[k]||'')===(n[k]||''))) { $('#nSaved') && ($('#nSaved').textContent='บันทึกแล้ว'); return; }
+  if (old && ['title','note','boardId','task','due','pinned','color','owner'].every(k=>(old[k]||'')===(n[k]||''))) { $('#nSaved') && ($('#nSaved').textContent='บันทึกแล้ว'); return; }
   if (!ED.created){ ED.created=true; n.createdAt=new Date().toISOString(); rememberBoard(n.boardId); }
-  const el=$('#nSaved'); const ok = await save('items', n, true);
+  const el=$('#nSaved'); const ok = await save('items', n, true); if (old && old.task!==n.task) syncSrcLine(n);
   if (el) el.textContent = ok ? 'บันทึกแล้ว ✓' : 'เก็บในเครื่องแล้ว จะซิงก์เมื่อออนไลน์';
   if (!$('#ov').classList.contains('open')) render();
 }
@@ -694,6 +743,7 @@ const SLASH = [
   ['วันที่วันนี้', ()=>new Date().toLocaleDateString('th-TH',{day:'numeric',month:'long',year:'numeric'}), 'calendar'],
   ['เวลาตอนนี้', ()=>{ const d=new Date(); return pad(d.getHours())+':'+pad(d.getMinutes()); }, 'clock'],
   ['ใส่วันครบกำหนด @', '@', 'calendar-plus'],
+  ['ผู้รับผิดชอบ 👤', '👤', 'smile'],
   ['โยงไปโน้ตอื่น [[ ]]', '[[', 'link-2'],
   ['เทมเพลตประชุม', ()=>meetingTemplate(), 'notebook-pen'],
 ];
@@ -835,8 +885,9 @@ document.addEventListener('click', e => {
   else if (a==='openLink'){ if(it){ safeUrl(it.url) ? window.open(it.url,'_blank','noopener') : dlgEdit(id); } }
   else if (a==='openTitle') openTitle(t.dataset.t);
   else if (a==='tick'){ e.preventDefault(); toggleLine(id, +t.dataset.i); }
-  else if (a==='tickItem' && it){ save('items', {...it, task: it.task==='done'?'todo':'done'}); }
-  else if (a==='move' && it){ save('items', {...it, task:t.dataset.to}); }
+  else if (a==='tickItem' && it){ const n={...it, task: it.task==='done'?'todo':'done'}; save('items', n); syncSrcLine(n); }
+  else if (a==='move' && it){ const n={...it, task:t.dataset.to}; save('items', n); syncSrcLine(n); }
+  else if (a==='follow'){ if (t.dataset.i!=null && t.dataset.i!=='') promote(id, +t.dataset.i); else dlgFollow(id); }
   else if (a==='pin' && it){ save('items', {...it, pinned:!it.pinned}); toast(it.pinned?'เลิกปักหมุดแล้ว':'ปักหมุดแล้ว — อยู่บนหน้าแรก'); }
   else if (a==='nPin'){ t.classList.toggle('on'); queueNote(); }
   else if (a==='nTrash'){ const nid=ED?.id; flushNote(); ED=null; closeDlg(); nid && setStatus(nid,'trashed','ย้ายไปถังขยะแล้ว'); }
@@ -870,6 +921,7 @@ document.addEventListener('click', e => {
 document.addEventListener('change', e => {
   if (e.target.id==='imgFile' && e.target.files[0]) setPending(e.target.files[0]);
   if (e.target.id==='popDate' && e.target.value) pick('date', e.target.value);
+  if (e.target.id==='nTask') $('.nwho')?.classList.toggle('hide', !e.target.value);
   if (/^n(Board|Task|Due)$/.test(e.target.id)){ if(e.target.id==='nDue') $('#nIcs')?.classList.toggle('hide', !e.target.value); if(e.target.id==='nTask' && e.target.value && !$('#nBody').value.trim()) {} queueNote(); }
 });
 document.addEventListener('submit', async e => {
@@ -982,4 +1034,55 @@ document.addEventListener('click', e => {
 document.addEventListener('change', e => {
   if (e.target.id==='dbCover' && e.target.files[0]){ pendingCover=e.target.files[0]; $('#dbCvPv').innerHTML=`<img src="${URL.createObjectURL(pendingCover)}" alt="">`; }
 });
+
+/* ---------- meetings: history + follow-up ---------- */
+function meetings(){ return live().filter(isMeeting).sort(byNew); }
+function meetStats(m){
+  const lines=checkLines(m.note).filter(c=>!c.linked), items=live().filter(x=>x.src===m.id && x.task), t=today();
+  const all=lines.length+items.length, done=lines.filter(c=>c.done).length+items.filter(x=>x.task==='done').length;
+  const late=lines.filter(c=>!c.done&&c.due&&c.due<t).length+items.filter(x=>x.task!=='done'&&x.due&&x.due<t).length;
+  return {all, done, open:all-done, late};
+}
+function meetRow(m){ const s=meetStats(m);
+  return `<button class="mrow" data-act="open" data-id="${esc(m.id)}"><span class="md">${fmtDate(m.createdAt)}</span><b>${hl(m.title||'ประชุม')}</b><span class="ms">${s.all?`งาน ${s.all} · เสร็จ ${s.done}${s.open?` · ค้าง ${s.open}`:''}${s.late?` · <i class="late">เลยกำหนด ${s.late}</i>`:''}`:'ไม่มีงานที่ต้องทำ'}</span></button>`; }
+function vMeetings(){
+  const ms=meetings().filter(matches);
+  if (!ms.length) return `<div class="empty-st">${ico('notebook-pen')}<h3>${S.q?'ไม่พบการประชุม':'ยังไม่มีบันทึกประชุม'}</h3><div><button class="btn p" data-act="meeting">${ico('plus')}จดประชุม</button></div></div>`;
+  return `<div class="mlist">${ms.map(meetRow).join('')}</div><p class="hint" style="margin-top:14px">แตะการประชุมเพื่อเปิดบันทึก · กด "ติดตาม" ที่งานเพื่อจดความคืบหน้า</p>`;
+}
+function dlgFollow(id){
+  const it=S.items.get(id); if(!it) return;
+  const src=it.src && S.items.get(it.src);
+  const hist=(it.note||'').split('\n').filter(l=>l.startsWith('▸ ')).reverse();
+  openDlg(`<h2>ติดตามงาน</h2><p class="ftitle">${esc(it.title||'งาน')}</p>
+    ${src?`<button type="button" class="btn s fsrc" data-act="open" data-id="${esc(src.id)}">📝 ดูต้นฉบับประชุม: ${esc(src.title||'')}</button>`:''}
+    <form id="dlgFollow" data-id="${esc(id)}" style="display:contents">
+      <div class="frow"><label class="field">สถานะ<select id="fuSt">${Object.entries(TASK_N).map(([k,n])=>`<option value="${k}" ${(it.task||'todo')===k?'selected':''}>${n}</option>`).join('')}</select></label>
+        <label class="field">กำหนดส่ง<input type="date" id="fuDue" value="${esc(it.due||'')}"></label></div>
+      <label class="field">ผู้รับผิดชอบ<input id="fuWho" value="${esc(it.owner||'')}" placeholder="เช่น ศูนย์โรคหัวใจ" autocomplete="off"></label>
+      <label class="field">ความคืบหน้า / ปัญหาที่พบ<textarea id="fuTxt" rows="3" placeholder="เช่น โทรตามแล้ว รอเอกสารอีก 2 ชุด"></textarea></label>
+      <div class="foot"><button type="button" class="btn g" data-act="open" data-id="${esc(id)}">เปิดโน้ตงาน</button><button type="button" class="btn g" data-act="close">ปิด</button><button class="btn p" type="submit">บันทึกการติดตาม</button></div>
+    </form>
+    <div class="fhist"><h3>ประวัติการติดตาม${hist.length?` <em>${hist.length}</em>`:''}</h3>${hist.length?hist.map(l=>`<div class="fh">${esc(l.slice(2))}</div>`).join(''):'<p class="hint">ยังไม่มีบันทึก</p>'}</div>`);
+}
+async function saveFollow(f){
+  const it=S.items.get(f.dataset.id); if(!it) return;
+  const st=$('#fuSt').value, due=$('#fuDue').value, who=$('#fuWho').value.trim(), txt=$('#fuTxt').value.trim().replace(/\s*\n\s*/g,' ');
+  const bits=[];
+  if ((due||'')!==(it.due||'')) bits.push(it.due&&due?`เลื่อนส่ง ${thShort(it.due)} → ${thShort(due)}`:due?`กำหนดส่ง ${thShort(due)}`:'ยกเลิกกำหนดส่ง');
+  if (who!==(it.owner||'')) bits.push('ผู้รับผิดชอบ: '+(who||'-'));
+  if (!txt && !bits.length && st===(it.task||'todo')){ toast('ยังไม่มีอะไรเปลี่ยน'); return; }
+  const d=new Date(), stamp=`${d.getDate()} ${TH_M[d.getMonth()]} ${(d.getFullYear()+543)%100} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const line=`▸ ${stamp} · [${TASK_N[st]}] ${[...bits, txt].filter(Boolean).join(' · ')}`.trim();
+  let note=(it.note||'').replace(/\s+$/,''); if(!/^## ติดตามงาน/m.test(note)) note=(note?note+'\n\n':'')+'## ติดตามงาน';
+  const next={...it, task:st, due, owner:who, note:note+'\n'+line};
+  closeDlg(); await save('items', next); syncSrcLine(next); toast('บันทึกการติดตามแล้ว');
+}
+document.addEventListener('click', e => {
+  const tf=e.target.closest('[data-tf]'); if (tf){ S.view={...S.view, tf:tf.dataset.tf}; render(); return; }
+  if (e.target.closest('[data-act="goMeet"]')) go({name:'tasks', tab:'meet'});
+});
+document.addEventListener('change', e => { if (e.target.id==='tWho'){ S.view={...S.view, who:e.target.value}; render(); } });
+document.addEventListener('submit', e => { if (e.target.id==='dlgFollow'){ e.preventDefault(); saveFollow(e.target); } });
+
 }
